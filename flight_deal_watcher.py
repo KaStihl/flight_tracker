@@ -321,6 +321,15 @@ def build_aviasales_link(origin, destination, depart_at, return_at=None, adults=
 # TRAVELPAYOUTS FETCH
 # ---------------------------------------------------------------------------
 
+def next_month_label(now):
+    """'YYYY-MM' of the month after `now`. December rolls over to January of the NEXT year
+    (it used to give '<this year>-01', a date in the past, so no return fares were found in
+    December)."""
+    year = now.year + (1 if now.month == 12 else 0)
+    month = now.month % 12 + 1
+    return f"{year}-{month:02d}"
+
+
 def fetch_cheapest_from_origin(origin, trip_type="one_way"):
     """
     Pulls cached cheapest fares FROM `origin` TO ANY destination.
@@ -348,8 +357,7 @@ def fetch_cheapest_from_origin(origin, trip_type="one_way"):
         # TODO: verify this actually forces round-trip pricing for a wildcard
         # destination — Travelpayouts docs are written around fixed routes.
         # A rolling month a few weeks out is a reasonable first guess:
-        next_month = (datetime.now(timezone.utc).month % 12) + 1
-        params["return_date"] = f"{datetime.now(timezone.utc).year}-{next_month:02d}"
+        params["return_date"] = next_month_label(datetime.now(timezone.utc))
 
     resp = requests.get(API_BASE, params=params, timeout=30)
     resp.raise_for_status()
@@ -587,32 +595,72 @@ def _recover_connection(conn):
     return get_db_connection()
 
 
+def deliver(send, errors):
+    """Runs `send()` (an e-mail), prints a readable hint on failure and records it in `errors`.
+    Returns True when the e-mail went out."""
+    try:
+        send()
+    except smtplib.SMTPAuthenticationError as e:
+        print(f"[ERROR] Gmail rejected the login: {e!r}")
+        print("[ERROR] The app password is no longer valid (changing the Google password "
+              "revokes all app passwords). Create a new one and update the "
+              "GMAIL_APP_PASSWORD secret in GitHub -> Settings -> Secrets and variables -> Actions.")
+        errors.append("Gmail login rejected (GMAIL_APP_PASSWORD invalid)")
+    except (smtplib.SMTPException, OSError) as e:
+        print(f"[ERROR] could not send the e-mail: {e!r}")
+        if isinstance(e, smtplib.SMTPServerDisconnected):
+            print("[ERROR] Gmail closed the connection during login. Usual causes: the app "
+                  "password was revoked (Google password change), a temporary Google block "
+                  "after failed logins, or GMAIL_ADDRESS does not match the account the app "
+                  "password was created for. Create a NEW app password, update "
+                  "GMAIL_APP_PASSWORD, and check GMAIL_ADDRESS.")
+        errors.append(f"E-mail: {e!r}")
+    else:
+        return True
+    return False
+
+
+def send_test_email():
+    msg = MIMEText("Test e-mail from the Flight Deal Watcher workflow.\n"
+                   "If you can read this, GMAIL_ADDRESS / GMAIL_APP_PASSWORD / ALERT_TO work.")
+    msg["Subject"] = "Flight Deal Watcher - test e-mail"
+    msg["From"] = GMAIL_ADDRESS
+    msg["To"] = ALERT_TO
+    _send_via_gmail(msg)
+
+
 def main():
     # One broken origin, a changed API shape or a failing e-mail must not take the rest of
     # the run down with it. Problems are collected, printed at the end, and make the run
     # exit non-zero so the workflow still shows red (and GitHub sends its failure mail).
     errors = []
+    run_started = time.monotonic()
 
     conn = get_db_connection()
     city_names = load_city_names()
     found_deals = []
     seen_keys = set()
+    print(f"[TIME] database + city names ready after {time.monotonic() - run_started:.1f}s")
 
     for origin in ORIGINS:
         for trip_type in ("one_way", "return"):
             label = f"{origin} ({trip_type})"
+            step_started = time.monotonic()
             try:
                 fares = fetch_cheapest_from_origin(origin, trip_type)
             except (requests.RequestException, ValueError, KeyError, AttributeError) as e:
                 print(f"[WARN] fetch failed for {label}: {e!r}")
                 errors.append(f"Travelpayouts fetch {label}: {e!r}")
                 continue
+            fetched_at = time.monotonic()
 
             try:
                 batch_deals = process_fares(conn, origin, trip_type, fares, city_names, seen_keys)
                 # Batch-commit once per origin/trip_type instead of once per
                 # fare row — see the note in save_price() for why.
                 conn.commit()
+                print(f"[TIME] {label}: {len(fares)} fares, fetch {fetched_at - step_started:.1f}s, "
+                      f"store {time.monotonic() - fetched_at:.1f}s")
             except psycopg2.Error as e:
                 print(f"[ERROR] database error for {label}: {e!r}")
                 errors.append(f"Database {label}: {e!r}")
@@ -632,24 +680,7 @@ def main():
         rss_matches = []
 
     if found_deals or rss_matches:
-        try:
-            send_alert_email(found_deals, rss_matches)
-        except smtplib.SMTPAuthenticationError as e:
-            print(f"[ERROR] Gmail rejected the login: {e!r}")
-            print("[ERROR] The app password is no longer valid (changing the Google password "
-                  "revokes all app passwords). Create a new one and update the "
-                  "GMAIL_APP_PASSWORD secret in GitHub -> Settings -> Secrets and variables -> Actions.")
-            errors.append("Gmail login rejected (GMAIL_APP_PASSWORD invalid)")
-        except (smtplib.SMTPException, OSError) as e:
-            print(f"[ERROR] could not send the alert e-mail: {e!r}")
-            if isinstance(e, smtplib.SMTPServerDisconnected):
-                print("[ERROR] Gmail closed the connection during login. Usual causes: the app "
-                      "password was revoked (Google password change), a temporary Google block "
-                      "after failed logins, or GMAIL_ADDRESS does not match the account the app "
-                      "password was created for. Create a NEW app password, update "
-                      "GMAIL_APP_PASSWORD, and check GMAIL_ADDRESS.")
-            errors.append(f"E-mail: {e!r}")
-        else:
+        if deliver(lambda: send_alert_email(found_deals, rss_matches), errors):
             # Only now are the deals / posts considered delivered. If the e-mail failed they stay
             # unmarked and are picked up again by the next run instead of being lost.
             try:
@@ -664,11 +695,18 @@ def main():
     else:
         print("Nothing above threshold this run.")
 
+    # Manual runs can ask for a test e-mail (workflow input "send_test_email"), so the Gmail
+    # settings can be checked without waiting for a deal to turn up.
+    if os.environ.get("SEND_TEST_EMAIL", "").strip().lower() in ("1", "true", "yes"):
+        if deliver(send_test_email, errors):
+            print(f"Test e-mail sent to {ALERT_TO}.")
+
     try:
         conn.close()
     except psycopg2.Error:
         pass
 
+    print(f"[TIME] run finished after {time.monotonic() - run_started:.1f}s")
     if errors:
         print(f"\n{len(errors)} problem(s) in this run:", file=sys.stderr)
         for e in errors:

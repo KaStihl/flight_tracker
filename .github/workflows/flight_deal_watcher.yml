@@ -10,7 +10,12 @@ on:
     # ~1 week of zero activity), so you shouldn't need to manually resume it.
     - cron: "0 6 * * *"
     - cron: "0 16 * * *"
-  workflow_dispatch: {}  # lets you trigger a manual run from the Actions tab
+  workflow_dispatch:  # lets you trigger a manual run from the Actions tab
+    inputs:
+      send_test_email:
+        description: "Send a test e-mail (checks the Gmail secrets without waiting for a deal)"
+        type: boolean
+        default: false
 
 jobs:
   scan:
@@ -36,5 +41,6 @@ jobs:
           ALERT_TO: ${{ secrets.ALERT_TO }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           AVIASALES_MARKER: ${{ secrets.AVIASALES_MARKER }}
+          SEND_TEST_EMAIL: ${{ inputs.send_test_email }}
           PYTHONUNBUFFERED: "1"  # log lines appear immediately, so a failure shows what came right before it
         run: python flight_deal_watcher.py
