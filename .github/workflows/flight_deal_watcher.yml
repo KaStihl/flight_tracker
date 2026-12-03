@@ -15,6 +15,7 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hung connection should fail the run, not burn runner minutes
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -35,4 +36,5 @@ jobs:
           ALERT_TO: ${{ secrets.ALERT_TO }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           AVIASALES_MARKER: ${{ secrets.AVIASALES_MARKER }}
+          PYTHONUNBUFFERED: "1"  # log lines appear immediately, so a failure shows what came right before it
         run: python flight_deal_watcher.py

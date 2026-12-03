@@ -52,7 +52,8 @@ Optional:
 """
 
 import os
-import statistics
+import sys
+import time
 import smtplib
 from email.mime.text import MIMEText
 from datetime import datetime, timezone
@@ -65,11 +66,20 @@ import psycopg2
 # CONFIG
 # ---------------------------------------------------------------------------
 
-TRAVELPAYOUTS_TOKEN = os.environ["TRAVELPAYOUTS_TOKEN"]
-GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
-GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
-ALERT_TO = os.environ.get("ALERT_TO", GMAIL_ADDRESS)
-DATABASE_URL = os.environ["DATABASE_URL"]
+def _require_env(name):
+    """A missing secret should say which one, not die with a bare KeyError."""
+    value = os.environ.get(name)
+    if not value:
+        sys.exit(f"[FATAL] Environment variable {name} is missing or empty "
+                 f"(set it as a GitHub Actions secret).")
+    return value
+
+
+TRAVELPAYOUTS_TOKEN = _require_env("TRAVELPAYOUTS_TOKEN")
+GMAIL_ADDRESS = _require_env("GMAIL_ADDRESS")
+GMAIL_APP_PASSWORD = _require_env("GMAIL_APP_PASSWORD")
+ALERT_TO = os.environ.get("ALERT_TO") or GMAIL_ADDRESS
+DATABASE_URL = _require_env("DATABASE_URL")
 AVIASALES_MARKER = os.environ.get("AVIASALES_MARKER")  # optional
 
 CURRENCY = "eur"
@@ -111,6 +121,20 @@ RSS_KEYWORDS = [name.lower() for name in ORIGINS.values()] + [
 # DB LAYER (Postgres / Supabase)
 # ---------------------------------------------------------------------------
 
+def connect_with_retry(attempts=3, delay_seconds=10):
+    """psycopg2.connect with a timeout (it can otherwise hang for minutes) and a couple of retries."""
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return psycopg2.connect(DATABASE_URL, connect_timeout=30)
+        except psycopg2.OperationalError as e:
+            last_error = e
+            print(f"[WARN] DB connect attempt {attempt}/{attempts} failed: {e}")
+            if attempt < attempts:
+                time.sleep(delay_seconds)
+    raise last_error
+
+
 def get_db_connection():
     """
     Connects to Supabase Postgres using the DATABASE_URL secret.
@@ -118,7 +142,7 @@ def get_db_connection():
     Connection string -> URI (use the "Session pooler" one for scripts that
     run briefly and disconnect, which is exactly this use case).
     """
-    conn = psycopg2.connect(DATABASE_URL)
+    conn = connect_with_retry()
     with conn.cursor() as cur:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS price_history (
@@ -137,6 +161,12 @@ def get_db_connection():
         cur.execute("ALTER TABLE price_history ADD COLUMN IF NOT EXISTS origin_name TEXT")
         cur.execute("ALTER TABLE price_history ADD COLUMN IF NOT EXISTS destination_name TEXT")
         cur.execute("ALTER TABLE price_history ADD COLUMN IF NOT EXISTS link TEXT")
+        # get_baseline() runs once per fare; without this index every call scans the whole,
+        # ever-growing table (the main reason a run takes 8-12 minutes).
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_price_history_route "
+            "ON price_history (origin, destination, trip_type)"
+        )
         cur.execute("""
             CREATE TABLE IF NOT EXISTS alerts_sent (
                 id SERIAL PRIMARY KEY,
@@ -195,17 +225,20 @@ def save_price(conn, origin, destination, price, trip_type, found_at,
 
 
 def get_baseline(conn, origin, destination, trip_type):
-    """Rolling median of historic prices for this route, BEFORE today's fetch."""
+    """Median of historic prices for this route, BEFORE today's fetch.
+
+    Computed in SQL (same value as statistics.median) so only two numbers travel over the
+    network instead of every historic row of the route."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT price FROM price_history WHERE origin=%s AND destination=%s AND trip_type=%s",
+            "SELECT count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY price) "
+            "FROM price_history WHERE origin=%s AND destination=%s AND trip_type=%s",
             (origin, destination, trip_type),
         )
-        rows = cur.fetchall()
-    prices = [r[0] for r in rows]
-    if len(prices) < MIN_SAMPLES_FOR_BASELINE:
-        return None, len(prices)
-    return statistics.median(prices), len(prices)
+        count, median = cur.fetchone()
+    if count < MIN_SAMPLES_FOR_BASELINE:
+        return None, count
+    return float(median), count
 
 
 def already_alerted(conn, origin, destination, price):
@@ -333,11 +366,21 @@ def fetch_cheapest_from_origin(origin, trip_type="one_way"):
         print(f"[WARN]   full payload: {payload}")
         return results
 
-    if not payload.get("data"):
+    data = payload.get("data")
+    if not data:
         print(f"[WARN] Travelpayouts success=true but empty 'data' for origin={origin} trip_type={trip_type}")
+        return results
+    if not isinstance(data, dict):
+        print(f"[WARN] Unexpected 'data' shape ({type(data).__name__}) for origin={origin} "
+              f"trip_type={trip_type}: the API format may have changed")
+        return results
 
-    for destination, entries in payload.get("data", {}).items():
-        for _, entry in entries.items():
+    for destination, entries in data.items():
+        if not isinstance(entries, dict):
+            continue
+        for entry in entries.values():
+            if not isinstance(entry, dict) or entry.get("price") is None:
+                continue  # skip a malformed entry instead of failing the whole run
             depart_at = entry.get("departure_at", datetime.now(timezone.utc).isoformat())
             return_at = entry.get("return_at")  # present for round-trip entries
             results.append({
@@ -365,6 +408,7 @@ def fetch_rss_deals(conn):
     first pass; tighten later if it's too noisy.
     """
     matches = []
+    matched_links = set()
     for feed_url in RSS_FEEDS:
         try:
             parsed = feedparser.parse(feed_url)
@@ -386,13 +430,18 @@ def fetch_rss_deals(conn):
             haystack = f"{title} {summary}".lower()
 
             if any(keyword in haystack for keyword in RSS_KEYWORDS):
-                matches.append({
-                    "title": title,
-                    "link": link,
-                    "source": feed_url,
-                })
+                if link not in matched_links:
+                    matched_links.add(link)
+                    matches.append({
+                        "title": title,
+                        "link": link,
+                        "source": feed_url,
+                    })
+                # A match is only marked as seen AFTER the e-mail went out (see main()),
+                # otherwise a failed e-mail silently swallows the post forever.
+                continue
 
-            # Mark as seen regardless of match, so we don't re-scan it forever.
+            # Non-matching entries are marked right away, so we don't re-scan them forever.
             mark_rss_entry_seen(conn, link)
 
     return matches
@@ -436,84 +485,195 @@ def send_alert_email(deals, rss_matches):
     msg["From"] = GMAIL_ADDRESS
     msg["To"] = ALERT_TO
 
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
-        server.starttls()
-        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-        server.send_message(msg)
+    _send_via_gmail(msg)
+
+
+def _send_via_gmail(msg, rounds=2, delay_seconds=15):
+    """Tries STARTTLS (587), then implicit SSL (465); repeats once after a pause.
+
+    Gmail sometimes just closes the connection during login (rate limiting / a flagged runner
+    IP) instead of answering 'wrong password'. That is worth a retry on the other port. A real
+    rejection (SMTPAuthenticationError) is not retried: a wrong password stays wrong."""
+    last_error = None
+    for attempt in range(1, rounds + 1):
+        for label, opener in (
+            ("587/STARTTLS", lambda: smtplib.SMTP("smtp.gmail.com", 587, timeout=60)),
+            ("465/SSL", lambda: smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60)),
+        ):
+            try:
+                with opener() as server:
+                    if label.endswith("STARTTLS"):
+                        server.starttls()
+                    server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                    server.send_message(msg)
+                return
+            except smtplib.SMTPAuthenticationError:
+                raise
+            except (smtplib.SMTPException, OSError) as e:
+                last_error = e
+                print(f"[WARN] e-mail attempt {attempt}/{rounds} via {label} failed: {e!r}")
+        if attempt < rounds:
+            time.sleep(delay_seconds)
+    raise last_error
 
 # ---------------------------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------------------------
 
+def process_fares(conn, origin, trip_type, fares, city_names, seen_keys):
+    """Stores one origin/trip_type batch and returns the deals found in it.
+
+    Nothing is marked as alerted here: that only happens after the e-mail was sent. `seen_keys`
+    is shared by the whole run: alerts_sent is unique on (origin, destination, price), so the same
+    key found as one_way and as return is reported once, as before."""
+    deals = []
+    batch_keys = set()  # same key twice inside this batch
+
+    for fare in fares:
+        destination = fare["destination"]
+        price = fare["price"]
+        found_at = fare["found_at"]
+        origin_name = ORIGINS.get(origin, city_names.get(origin, origin))
+        destination_name = city_names.get(destination, destination)
+
+        baseline, sample_count = get_baseline(conn, origin, destination, trip_type)
+
+        # Always store the observation — this is what builds the
+        # baseline over time, so keep it even on the first (silent) runs.
+        save_price(
+            conn, origin, destination, price, trip_type, found_at,
+            origin_name=origin_name,
+            destination_name=destination_name,
+            link=fare.get("link"),
+        )
+
+        if baseline is None:
+            continue  # not enough history yet for this route
+
+        discount_pct = (1 - price / baseline) * 100
+        saving_eur = baseline - price
+
+        is_deal = (
+            price <= baseline * DEAL_RATIO_THRESHOLD
+            and saving_eur >= MIN_ABSOLUTE_SAVING_EUR
+        )
+
+        key = (origin, destination, price)
+        if (is_deal and key not in seen_keys and key not in batch_keys
+                and not already_alerted(conn, origin, destination, price)):
+            batch_keys.add(key)
+            deals.append({
+                "origin": origin,
+                "destination": destination,
+                "origin_name": origin_name,
+                "destination_name": destination_name,
+                "price": price,
+                "baseline": baseline,
+                "discount_pct": discount_pct,
+                "trip_type": trip_type,
+                "link": fare.get("link"),
+            })
+    return deals
+
+
+def _recover_connection(conn):
+    """After a DB error: roll back, or reconnect if the connection itself is gone."""
+    try:
+        if not conn.closed:
+            conn.rollback()
+            return conn
+    except psycopg2.Error:
+        pass
+    return get_db_connection()
+
+
 def main():
+    # One broken origin, a changed API shape or a failing e-mail must not take the rest of
+    # the run down with it. Problems are collected, printed at the end, and make the run
+    # exit non-zero so the workflow still shows red (and GitHub sends its failure mail).
+    errors = []
+
     conn = get_db_connection()
     city_names = load_city_names()
     found_deals = []
+    seen_keys = set()
 
     for origin in ORIGINS:
         for trip_type in ("one_way", "return"):
+            label = f"{origin} ({trip_type})"
             try:
                 fares = fetch_cheapest_from_origin(origin, trip_type)
-            except requests.RequestException as e:
-                print(f"[WARN] fetch failed for {origin} ({trip_type}): {e}")
+            except (requests.RequestException, ValueError, KeyError, AttributeError) as e:
+                print(f"[WARN] fetch failed for {label}: {e!r}")
+                errors.append(f"Travelpayouts fetch {label}: {e!r}")
                 continue
 
-            for fare in fares:
-                destination = fare["destination"]
-                price = fare["price"]
-                found_at = fare["found_at"]
-                origin_name = ORIGINS.get(origin, city_names.get(origin, origin))
-                destination_name = city_names.get(destination, destination)
+            try:
+                batch_deals = process_fares(conn, origin, trip_type, fares, city_names, seen_keys)
+                # Batch-commit once per origin/trip_type instead of once per
+                # fare row — see the note in save_price() for why.
+                conn.commit()
+            except psycopg2.Error as e:
+                print(f"[ERROR] database error for {label}: {e!r}")
+                errors.append(f"Database {label}: {e!r}")
+                conn = _recover_connection(conn)
+                continue
+            found_deals.extend(batch_deals)
+            # Only after a successful commit, so a database error does not hide these deals
+            # from the other trip type's batch.
+            seen_keys.update((d["origin"], d["destination"], d["price"]) for d in batch_deals)
 
-                baseline, sample_count = get_baseline(conn, origin, destination, trip_type)
-
-                # Always store the observation — this is what builds the
-                # baseline over time, so keep it even on the first (silent) runs.
-                save_price(
-                    conn, origin, destination, price, trip_type, found_at,
-                    origin_name=origin_name,
-                    destination_name=destination_name,
-                    link=fare.get("link"),
-                )
-
-                if baseline is None:
-                    continue  # not enough history yet for this route
-
-                discount_pct = (1 - price / baseline) * 100
-                saving_eur = baseline - price
-
-                is_deal = (
-                    price <= baseline * DEAL_RATIO_THRESHOLD
-                    and saving_eur >= MIN_ABSOLUTE_SAVING_EUR
-                )
-
-                if is_deal and not already_alerted(conn, origin, destination, price):
-                    found_deals.append({
-                        "origin": origin,
-                        "destination": destination,
-                        "origin_name": origin_name,
-                        "destination_name": destination_name,
-                        "price": price,
-                        "baseline": baseline,
-                        "discount_pct": discount_pct,
-                        "trip_type": trip_type,
-                        "link": fare.get("link"),
-                    })
-                    mark_alerted(conn, origin, destination, price)
-
-            # Batch-commit once per origin/trip_type instead of once per
-            # fare row — see the note in save_price() for why.
-            conn.commit()
-
-    rss_matches = fetch_rss_deals(conn)
+    try:
+        rss_matches = fetch_rss_deals(conn)
+    except psycopg2.Error as e:
+        print(f"[ERROR] database error while reading RSS state: {e!r}")
+        errors.append(f"Database (RSS): {e!r}")
+        conn = _recover_connection(conn)
+        rss_matches = []
 
     if found_deals or rss_matches:
-        send_alert_email(found_deals, rss_matches)
-        print(f"Sent alert with {len(found_deals)} price deal(s) and {len(rss_matches)} RSS match(es).")
+        try:
+            send_alert_email(found_deals, rss_matches)
+        except smtplib.SMTPAuthenticationError as e:
+            print(f"[ERROR] Gmail rejected the login: {e!r}")
+            print("[ERROR] The app password is no longer valid (changing the Google password "
+                  "revokes all app passwords). Create a new one and update the "
+                  "GMAIL_APP_PASSWORD secret in GitHub -> Settings -> Secrets and variables -> Actions.")
+            errors.append("Gmail login rejected (GMAIL_APP_PASSWORD invalid)")
+        except (smtplib.SMTPException, OSError) as e:
+            print(f"[ERROR] could not send the alert e-mail: {e!r}")
+            if isinstance(e, smtplib.SMTPServerDisconnected):
+                print("[ERROR] Gmail closed the connection during login. Usual causes: the app "
+                      "password was revoked (Google password change), a temporary Google block "
+                      "after failed logins, or GMAIL_ADDRESS does not match the account the app "
+                      "password was created for. Create a NEW app password, update "
+                      "GMAIL_APP_PASSWORD, and check GMAIL_ADDRESS.")
+            errors.append(f"E-mail: {e!r}")
+        else:
+            # Only now are the deals / posts considered delivered. If the e-mail failed they stay
+            # unmarked and are picked up again by the next run instead of being lost.
+            try:
+                for d in found_deals:
+                    mark_alerted(conn, d["origin"], d["destination"], d["price"])
+                for m in rss_matches:
+                    mark_rss_entry_seen(conn, m["link"])
+            except psycopg2.Error as e:
+                print(f"[ERROR] e-mail sent, but could not record it: {e!r} (may be sent again)")
+                errors.append(f"Database (mark sent): {e!r}")
+            print(f"Sent alert with {len(found_deals)} price deal(s) and {len(rss_matches)} RSS match(es).")
     else:
         print("Nothing above threshold this run.")
 
-    conn.close()
+    try:
+        conn.close()
+    except psycopg2.Error:
+        pass
+
+    if errors:
+        print(f"\n{len(errors)} problem(s) in this run:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
