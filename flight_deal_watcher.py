@@ -56,11 +56,12 @@ import sys
 import time
 import smtplib
 from email.mime.text import MIMEText
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 import feedparser
 import psycopg2
+from psycopg2.extras import execute_values
 
 # ---------------------------------------------------------------------------
 # CONFIG
@@ -76,8 +77,10 @@ def _require_env(name):
 
 
 TRAVELPAYOUTS_TOKEN = _require_env("TRAVELPAYOUTS_TOKEN")
-GMAIL_ADDRESS = _require_env("GMAIL_ADDRESS")
-GMAIL_APP_PASSWORD = _require_env("GMAIL_APP_PASSWORD")
+GMAIL_ADDRESS = _require_env("GMAIL_ADDRESS").strip()
+# Google shows app passwords as "abcd efgh ijkl mnop". A pasted copy can carry spaces, a
+# non-breaking space or a trailing newline; none of it belongs to the password.
+GMAIL_APP_PASSWORD = "".join(_require_env("GMAIL_APP_PASSWORD").split())
 ALERT_TO = os.environ.get("ALERT_TO") or GMAIL_ADDRESS
 DATABASE_URL = _require_env("DATABASE_URL")
 AVIASALES_MARKER = os.environ.get("AVIASALES_MARKER")  # optional
@@ -100,6 +103,16 @@ DEAL_RATIO_THRESHOLD = 0.55       # alert if price <= 55% of rolling median
 MIN_ABSOLUTE_SAVING_EUR = 30      # ignore noise on already-cheap routes
 
 API_BASE = "https://api.travelpayouts.com/v1/prices/cheap"
+
+# Ryanair publishes the cheapest one-way fare per destination through the (undocumented) fare
+# finder behind its own "cheap flights" page. Used only for these origins, twice a day, one
+# request each. Its prices get their own trip_type so the baseline is never mixed with the
+# Travelpayouts cache. The endpoint is not an official API and may change without notice.
+RYANAIR_ORIGINS = ("BTS", "VIE")
+RYANAIR_TRIP_TYPE = "one_way_ryanair"
+RYANAIR_DAYS_AHEAD = 120
+RYANAIR_API = "https://services-api.ryanair.com/farfnd/v4/oneWayFares"
+RYANAIR_USER_AGENT = "FKsLabFlightWatcher/1.0 (personal use; +https://fkslab.com)"
 
 # RSS deal feeds — see NOTE in the module docstring about verifying these.
 RSS_FEEDS = [
@@ -205,40 +218,40 @@ def load_city_names():
         return {}
 
 
-def save_price(conn, origin, destination, price, trip_type, found_at,
-                origin_name=None, destination_name=None, link=None):
+def save_prices(conn, rows):
+    """Inserts all observations of one origin/trip_type in a single statement.
+
+    `rows` are (origin, destination, price, trip_type, found_at, origin_name,
+    destination_name, link) tuples. One round-trip instead of one per fare: with a few hundred
+    fares per origin and a remote database, per-row inserts (plus per-row baseline queries)
+    made a run take ~10 minutes. No commit here — main() commits once per batch."""
+    if not rows:
+        return
+    checked_at = datetime.now(timezone.utc).isoformat()
+    values = [(o, d, p, t, f, checked_at, on, dn, lk) for (o, d, p, t, f, on, dn, lk) in rows]
     with conn.cursor() as cur:
-        cur.execute(
+        execute_values(
+            cur,
             "INSERT INTO price_history "
             "(origin, destination, price, trip_type, found_at, checked_at, "
-            " origin_name, destination_name, link) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (origin, destination, price, trip_type, found_at,
-             datetime.now(timezone.utc).isoformat(),
-             origin_name, destination_name, link),
+            " origin_name, destination_name, link) VALUES %s",
+            values,
+            page_size=500,
         )
-    # No commit here anymore — batched once per origin/trip_type in main()
-    # instead of once per fare row. With "to anywhere" returning potentially
-    # hundreds of fares per origin, per-row commits meant thousands of
-    # individual network round-trips to Supabase per run, which is what was
-    # almost certainly behind the 1h20m runtime.
 
 
-def get_baseline(conn, origin, destination, trip_type):
-    """Median of historic prices for this route, BEFORE today's fetch.
+def get_baselines(conn, origin, trip_type):
+    """{destination: (sample_count, median_price)} for one origin/trip_type, BEFORE today's fetch.
 
-    Computed in SQL (same value as statistics.median) so only two numbers travel over the
-    network instead of every historic row of the route."""
+    One grouped query for the whole batch; the median is computed in SQL (same value as
+    statistics.median) so only two numbers per route travel over the network."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY price) "
-            "FROM price_history WHERE origin=%s AND destination=%s AND trip_type=%s",
-            (origin, destination, trip_type),
+            "SELECT destination, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY price) "
+            "FROM price_history WHERE origin=%s AND trip_type=%s GROUP BY destination",
+            (origin, trip_type),
         )
-        count, median = cur.fetchone()
-    if count < MIN_SAMPLES_FOR_BASELINE:
-        return None, count
-    return float(median), count
+        return {dest: (count, float(median)) for dest, count, median in cur.fetchall()}
 
 
 def already_alerted(conn, origin, destination, price):
@@ -400,6 +413,62 @@ def fetch_cheapest_from_origin(origin, trip_type="one_way"):
     return results
 
 # ---------------------------------------------------------------------------
+# RYANAIR FETCH (direct, one-way, cheapest per destination)
+# ---------------------------------------------------------------------------
+
+def build_ryanair_link(origin, destination, depart_date):
+    """Search link for one date; depart_date is 'YYYY-MM-DD'."""
+    return ("https://www.ryanair.com/gb/en/trip/flights/select"
+            f"?adults=1&teens=0&children=0&infants=0&dateOut={depart_date}&dateIn="
+            f"&isConnectedFlight=false&isReturn=false&discount=0&promoCode="
+            f"&originIata={origin}&destinationIata={destination}")
+
+
+def fetch_ryanair_fares(origin):
+    """Cheapest one-way Ryanair fare per destination from `origin`, next RYANAIR_DAYS_AHEAD days.
+
+    Returns the same fare dicts as fetch_cheapest_from_origin. Raises on HTTP errors or an
+    unexpected response shape, so a changed endpoint shows up as a red run, not as silence."""
+    today = datetime.now(timezone.utc).date()
+    params = {
+        "departureAirportIataCode": origin,
+        "outboundDepartureDateFrom": (today + timedelta(days=1)).isoformat(),
+        "outboundDepartureDateTo": (today + timedelta(days=RYANAIR_DAYS_AHEAD)).isoformat(),
+        "currency": CURRENCY.upper(),
+        "limit": 300,
+    }
+    resp = requests.get(RYANAIR_API, params=params, timeout=30,
+                        headers={"User-Agent": RYANAIR_USER_AGENT})
+    resp.raise_for_status()
+    payload = resp.json()
+
+    fares = payload.get("fares") if isinstance(payload, dict) else None
+    if fares is None:
+        raise ValueError("Ryanair response has no 'fares' list (API format changed?)")
+    if payload.get("nextPage"):
+        print(f"[WARN] Ryanair has more than one page for {origin}; only the first is read")
+
+    results = []
+    for fare in fares:
+        try:
+            outbound = fare["outbound"]
+            destination = outbound["arrivalAirport"]["iataCode"]
+            price = float(outbound["price"]["value"])
+            depart_at = outbound["departureDate"]
+        except (KeyError, TypeError, ValueError):
+            continue  # skip a malformed entry instead of failing the whole run
+        arrival = outbound["arrivalAirport"]
+        name = (arrival.get("city") or {}).get("name") or arrival.get("name")
+        results.append({
+            "destination": destination,
+            "destination_name": name,
+            "price": price,
+            "found_at": depart_at,
+            "link": build_ryanair_link(origin, destination, depart_at[:10]),
+        })
+    return results
+
+# ---------------------------------------------------------------------------
 # RSS FETCH (community/editorial deal sites)
 # ---------------------------------------------------------------------------
 
@@ -536,26 +605,25 @@ def process_fares(conn, origin, trip_type, fares, city_names, seen_keys):
     key found as one_way and as return is reported once, as before."""
     deals = []
     batch_keys = set()  # same key twice inside this batch
+    rows = []
+
+    # Baselines are read once, BEFORE this batch is stored, so they reflect history only.
+    baselines = get_baselines(conn, origin, trip_type)
+    origin_name = ORIGINS.get(origin, city_names.get(origin, origin))
 
     for fare in fares:
         destination = fare["destination"]
         price = fare["price"]
         found_at = fare["found_at"]
-        origin_name = ORIGINS.get(origin, city_names.get(origin, origin))
-        destination_name = city_names.get(destination, destination)
-
-        baseline, sample_count = get_baseline(conn, origin, destination, trip_type)
+        destination_name = fare.get("destination_name") or city_names.get(destination, destination)
 
         # Always store the observation — this is what builds the
         # baseline over time, so keep it even on the first (silent) runs.
-        save_price(
-            conn, origin, destination, price, trip_type, found_at,
-            origin_name=origin_name,
-            destination_name=destination_name,
-            link=fare.get("link"),
-        )
+        rows.append((origin, destination, price, trip_type, found_at,
+                     origin_name, destination_name, fare.get("link")))
 
-        if baseline is None:
+        sample_count, baseline = baselines.get(destination, (0, None))
+        if sample_count < MIN_SAMPLES_FOR_BASELINE or baseline is None:
             continue  # not enough history yet for this route
 
         discount_pct = (1 - price / baseline) * 100
@@ -581,6 +649,8 @@ def process_fares(conn, origin, trip_type, fares, city_names, seen_keys):
                 "trip_type": trip_type,
                 "link": fare.get("link"),
             })
+
+    save_prices(conn, rows)
     return deals
 
 
@@ -642,34 +712,39 @@ def main():
     seen_keys = set()
     print(f"[TIME] database + city names ready after {time.monotonic() - run_started:.1f}s")
 
-    for origin in ORIGINS:
-        for trip_type in ("one_way", "return"):
-            label = f"{origin} ({trip_type})"
-            step_started = time.monotonic()
-            try:
-                fares = fetch_cheapest_from_origin(origin, trip_type)
-            except (requests.RequestException, ValueError, KeyError, AttributeError) as e:
-                print(f"[WARN] fetch failed for {label}: {e!r}")
-                errors.append(f"Travelpayouts fetch {label}: {e!r}")
-                continue
-            fetched_at = time.monotonic()
+    jobs = [(o, t) for o in ORIGINS for t in ("one_way", "return")]
+    jobs += [(o, RYANAIR_TRIP_TYPE) for o in RYANAIR_ORIGINS]
 
-            try:
-                batch_deals = process_fares(conn, origin, trip_type, fares, city_names, seen_keys)
-                # Batch-commit once per origin/trip_type instead of once per
-                # fare row — see the note in save_price() for why.
-                conn.commit()
-                print(f"[TIME] {label}: {len(fares)} fares, fetch {fetched_at - step_started:.1f}s, "
-                      f"store {time.monotonic() - fetched_at:.1f}s")
-            except psycopg2.Error as e:
-                print(f"[ERROR] database error for {label}: {e!r}")
-                errors.append(f"Database {label}: {e!r}")
-                conn = _recover_connection(conn)
-                continue
-            found_deals.extend(batch_deals)
-            # Only after a successful commit, so a database error does not hide these deals
-            # from the other trip type's batch.
-            seen_keys.update((d["origin"], d["destination"], d["price"]) for d in batch_deals)
+    for origin, trip_type in jobs:
+        label = f"{origin} ({trip_type})"
+        step_started = time.monotonic()
+        try:
+            if trip_type == RYANAIR_TRIP_TYPE:
+                fares = fetch_ryanair_fares(origin)
+            else:
+                fares = fetch_cheapest_from_origin(origin, trip_type)
+        except (requests.RequestException, ValueError, KeyError, AttributeError) as e:
+            print(f"[WARN] fetch failed for {label}: {e!r}")
+            errors.append(f"Fetch {label}: {e!r}")
+            continue
+        fetched_at = time.monotonic()
+
+        try:
+            batch_deals = process_fares(conn, origin, trip_type, fares, city_names, seen_keys)
+            # Batch-commit once per origin/trip_type instead of once per
+            # fare row — see the note in save_price() for why.
+            conn.commit()
+            print(f"[TIME] {label}: {len(fares)} fares, fetch {fetched_at - step_started:.1f}s, "
+                  f"store {time.monotonic() - fetched_at:.1f}s")
+        except psycopg2.Error as e:
+            print(f"[ERROR] database error for {label}: {e!r}")
+            errors.append(f"Database {label}: {e!r}")
+            conn = _recover_connection(conn)
+            continue
+        found_deals.extend(batch_deals)
+        # Only after a successful commit, so a database error does not hide these deals
+        # from the other trip type's batch.
+        seen_keys.update((d["origin"], d["destination"], d["price"]) for d in batch_deals)
 
     try:
         rss_matches = fetch_rss_deals(conn)
