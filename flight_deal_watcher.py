@@ -13,17 +13,15 @@ noise on cheap short-haul routes. Comparing each route's current price to its
 OWN rolling median catches genuine anomalies regardless of distance.
 
 Also pulls in a second, complementary layer: RSS feeds from a couple of known
-manually-curated deal sites (The Flight Deal, Secret Flying). These are
+manually-curated deal sites (The Flight Deal). These are
 community/editorial deal spotters, not price-anomaly algorithms — they catch
 things a pure stats-based scan misses, but most of their volume is
 US-departure content, so entries get filtered by keyword match against your
 tracked origin cities/countries before making it into your email. RSS entries
 already carry their own direct link to the source post.
 
-NOTE on RSS URLs: https://www.theflightdeal.com/feed is confirmed current as
-of their 2023 site update. The Secret Flying feed URL below was found via a
-third-party feed directory, not fetched and verified directly — open it in a
-browser once before relying on it.
+NOTE on RSS URLs: https://www.theflightdeal.com/feed is confirmed current
+(re-checked December 2026: it serves RSS XML).
 
 Direct flight links: for the Travelpayouts price anomalies, the email
 includes a generated Aviasales search-results link (route + dates prefilled)
@@ -115,9 +113,9 @@ RYANAIR_API = "https://services-api.ryanair.com/farfnd/v4/oneWayFares"
 RYANAIR_USER_AGENT = "FKsLabFlightWatcher/1.0 (personal use; +https://fkslab.com)"
 
 # RSS deal feeds — see NOTE in the module docstring about verifying these.
+# (Secret Flying was removed: its /feed/ URL returns an HTML page, not RSS.)
 RSS_FEEDS = [
     "https://www.theflightdeal.com/feed",
-    "https://www.secretflying.com/feed/",
 ]
 
 # Keywords used to match RSS post titles/summaries against our tracked
@@ -396,6 +394,7 @@ def fetch_cheapest_from_origin(origin, trip_type="one_way"):
               f"trip_type={trip_type}: the API format may have changed")
         return results
 
+    airlines = {}
     for destination, entries in data.items():
         if not isinstance(entries, dict):
             continue
@@ -404,12 +403,18 @@ def fetch_cheapest_from_origin(origin, trip_type="one_way"):
                 continue  # skip a malformed entry instead of failing the whole run
             depart_at = entry.get("departure_at", datetime.now(timezone.utc).isoformat())
             return_at = entry.get("return_at")  # present for round-trip entries
+            airline = entry.get("airline") or "?"
+            airlines[airline] = airlines.get(airline, 0) + 1
             results.append({
                 "destination": destination,
                 "price": entry["price"],
                 "found_at": depart_at,
                 "link": build_aviasales_link(origin, destination, depart_at, return_at),
             })
+    # Which carriers does the Travelpayouts cache actually contain? (Is Wizz Air, "W6", in it?)
+    top = sorted(airlines.items(), key=lambda kv: -kv[1])[:8]
+    print(f"[INFO] carriers in Travelpayouts data for {origin} {trip_type}: "
+          + ", ".join(f"{a}={n}" for a, n in top) + f" (W6 = {airlines.get('W6', 0)})")
     return results
 
 # ---------------------------------------------------------------------------

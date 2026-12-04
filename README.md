@@ -17,7 +17,7 @@ GitHub Actions (cron 06:00 a 16:00 UTC, alebo ručne)
   │       └─ porovnaj s mediánom danej trasy (z doterajšej histórie)
   │             → ak cena <= 55 % mediánu A úspora >= 30 EUR → deal
   │
-  ├─ RSS feedy (The Flight Deal, Secret Flying) → filter podľa miest/krajín → rss_seen
+  ├─ RSS feed (The Flight Deal) → filter podľa miest/krajín → rss_seen
   │
   └─ Ak sa niečo našlo → email cez Gmail SMTP (s priamym linkom na let)
      Deal sa označí ako odoslaný (alerts_sent) až PO úspešnom odoslaní mailu.
@@ -145,6 +145,7 @@ Každý beh vypíše časy krokov:
 |---|---|
 | `[WARN] ... empty 'data' for origin=XXX trip_type=return` | Travelpayouts nemá pre túto trasu spiatočné ceny, beh nezhodí |
 | `[WARN] RSS feed looks broken or unreachable` | Feed je nedostupný alebo zmenený, beh nezhodí |
+| `[INFO] carriers in Travelpayouts data for BTS one_way: FR=.., W6=..` | Ktorí dopravcovia sú v dátach Travelpayouts. `W6` je Wizz Air |
 | `Nothing above threshold this run.` | Žiadny deal, mail sa neposielal |
 | `Sent alert with N price deal(s)...` | Mail odišiel |
 | `[ERROR] ... Gmail ...` | Pozri sekciu Gmail vyššie |
@@ -197,14 +198,15 @@ stránkou Ryanairu s lacnými letenkami. Vracia najlacnejší one-way let do ka�
 | Zdroj | Výsledok | Stav |
 |---|---|---|
 | **Ryanair** | Verejný fare finder funguje bez prihlásenia | **Zapojené** (BTS, VIE) |
-| **Wizz Air** | Stránka je za AWS WAF s overením človeka. Obchádzanie ochrany nerobíme | Nezapojené |
+| **Wizz Air** | Nemá oficiálne API. Stránka je za AWS WAF s overením človeka a ceny sa dajú získať len scrapermi, ktoré ochranu obchádzajú (napr. platné aktory na Apify). Obchádzanie ochrany nerobíme | Nezapojené. Do logu sa vypisuje, koľko záznamov z Travelpayouts patrí Wizzu (`W6 = N`), podľa toho sa rozhodne, či je v jeho dátach |
+| **Wizz Discount Club** | Zľavy sa dajú sledovať ručne, bez automatizácie | Ručne |
 | **Kiwi.com** | Web má CAPTCHA. Oficiálne rozhranie (Tequila) vyžaduje registráciu a API kľúč, otvorenosť novej registrácie sme nepotvrdili | Nezapojené, možné po získaní kľúča |
 | **Pelikan.sk** | Cestovná kancelária bez verejného API, web za Cloudflare. Nenašli sme spôsob, ako ceny čítať bez scrapingu stránky | Nezapojené |
 
 ## Známe obmedzenia
 
-- **Secret Flying RSS** hlási `broken or unreachable`. Buď sa zmenila URL, alebo feed
-  blokuje GitHub runnery. Nájdi aktuálnu na secretflying.com alebo ju vyhoď z `RSS_FEEDS`.
+- **Secret Flying** bol z `RSS_FEEDS` odstránený (4. 12. 2026): jeho `/feed/` vracia
+  HTML stránku, nie RSS. Ak nájdeš funkčnú RSS adresu, pridaj ju späť do `RSS_FEEDS`.
 - **RSS keyword matching** je jednoduchý substring (nie NLP), zachytí "Vienna", nezachytí
   len "VIE".
 - **Aviasales odkazy** v maile nie sú affiliate-tracked, kým nenastavíš `AVIASALES_MARKER`.
